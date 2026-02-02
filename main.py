@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from curl_cffi import requests
 from openpyxl import Workbook, load_workbook
-from openpyxl.styles import Font, Alignment, PatternFill
+from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
 from openpyxl.utils import get_column_letter
 
 
@@ -78,14 +78,6 @@ def okopf_to_text(okopf: dict) -> str:
     return " — ".join([x for x in (code, name) if x])
 
 
-def okved_to_text(okved: dict) -> str:
-    if not isinstance(okved, dict):
-        return ""
-    code = clean(okved.get("code"))
-    name = clean(okved.get("name"))
-    return " — ".join([x for x in (code, name) if x])
-
-
 def okved_code_only(okved: dict) -> str:
     if not isinstance(okved, dict):
         return ""
@@ -94,21 +86,17 @@ def okved_code_only(okved: dict) -> str:
 
 def legal_short_type_from_okopf(fed: dict) -> str:
     """
-    Нормальный тип: ООО/АО/ПАО/ЗАО/ЖСК...
+    Короткий тип юрлица: ООО/АО/ПАО/ЗАО/ЖСК...
     """
     okopf_name = clean(deep_get(fed, ["okopf", "name"])).lower()
     okopf_code = clean(deep_get(fed, ["okopf", "code"]))
 
-    # ООО: и "общество", и "общества" — главное, что есть "ограниченной ответственностью"
     if "ограниченной ответственностью" in okopf_name:
         return "ООО"
-
     if "публичное акционерное общество" in okopf_name or re.search(r"\bпао\b", okopf_name):
         return "ПАО"
-
     if "закрытое акционерное общество" in okopf_name or re.search(r"\bзао\b", okopf_name):
         return "ЗАО"
-
     if "акционерное общество" in okopf_name or re.search(r"\bао\b", okopf_name):
         return "АО"
 
@@ -168,7 +156,7 @@ def make_compact_company_title(fed: dict, fallback_name: str = "") -> str:
     return f'{typ} "{quoted}"' if quoted else typ
 
 
-# ----------------- Excel (safe + readable) -----------------
+# ----------------- Excel writer (safe + styled) -----------------
 class SafeExcelWriter:
     def __init__(self, filename: str, legal_headers: List[str], person_headers: List[str]):
         self.filename = filename
@@ -181,11 +169,11 @@ class SafeExcelWriter:
             if "Sheet" in self.wb.sheetnames and len(self.wb.sheetnames) == 1:
                 self.wb.remove(self.wb["Sheet"])
 
-        self.legal_headers = legal_headers
-        self.person_headers = person_headers
-
         self.sheet_legals = "Юрлица"
         self.sheet_persons = "Физлица"
+
+        self.legal_headers = legal_headers
+        self.person_headers = person_headers
 
         self.ws_legals = self._ensure_sheet(self.sheet_legals, legal_headers)
         self.ws_persons = self._ensure_sheet(self.sheet_persons, person_headers)
@@ -193,26 +181,30 @@ class SafeExcelWriter:
         self._max_len_legals = {h: len(h) for h in legal_headers}
         self._max_len_persons = {h: len(h) for h in person_headers}
 
-    def _style_header(self, ws, headers: List[str]):
-        ws.freeze_panes = "A2"  # закрепить первую строку
-        ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}1"  # фильтры
-
-        header_font = Font(bold=True)
-        header_fill = PatternFill("solid", fgColor="D9E1F2")  # мягкий голубой
+    def _style_header_row(self, ws, headers: List[str]):
+        # ✅ СИНЯЯ (голубая) шапка
+        header_font = Font(bold=True, color="000000")
+        header_fill = PatternFill("solid", fgColor="D9E1F2")  # голубой, как просила
         header_align = Alignment(horizontal="center", vertical="center", wrap_text=True)
 
-        ws.row_dimensions[1].height = 22
+        thin = Side(style="thin", color="A0A0A0")
+        border = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}1"
+        ws.row_dimensions[1].height = 26
 
         for col_idx, h in enumerate(headers, start=1):
-            c = ws.cell(row=1, column=col_idx)
-            c.value = h
+            c = ws.cell(row=1, column=col_idx, value=h)
             c.font = header_font
             c.fill = header_fill
             c.alignment = header_align
-            ws.column_dimensions[get_column_letter(col_idx)].width = min(max(len(h) + 2, 10), 45)
+            c.border = border
 
-        # чуть шире первая колонка (наименование)
-        ws.column_dimensions["A"].width = max(ws.column_dimensions["A"].width or 10, 40)
+            base = max(10, min(len(h) + 2, 35))
+            ws.column_dimensions[get_column_letter(col_idx)].width = base
+
+        ws.column_dimensions["A"].width = max(ws.column_dimensions["A"].width or 10, 38)
 
     def _ensure_sheet(self, name: str, headers: List[str]):
         if name in self.wb.sheetnames:
@@ -223,16 +215,15 @@ class SafeExcelWriter:
                 ws.title = backup_name
                 ws = self.wb.create_sheet(name)
                 ws.append(headers)
-                self._style_header(ws, headers)
-            elif ws.max_row < 1:
-                ws.append(headers)
-                self._style_header(ws, headers)
+                self._style_header_row(ws, headers)
             else:
-                self._style_header(ws, headers)
+                if ws.max_row < 1:
+                    ws.append(headers)
+                self._style_header_row(ws, headers)
         else:
             ws = self.wb.create_sheet(name)
             ws.append(headers)
-            self._style_header(ws, headers)
+            self._style_header_row(ws, headers)
         return ws
 
     def _update_widths(self, ws, headers: List[str], row_dict: Dict[str, Any], max_len_map: Dict[str, int]):
@@ -244,7 +235,7 @@ class SafeExcelWriter:
             if len(s) > max_len_map[h]:
                 max_len_map[h] = len(s)
                 col_letter = get_column_letter(idx)
-                ws.column_dimensions[col_letter].width = min(max_len_map[h] + 2, 60)
+                ws.column_dimensions[col_letter].width = max(10, min(max_len_map[h] + 2, 60))
 
     def append_rows(self, sheet_name: str, headers: List[str], rows: List[Dict[str, Any]]):
         if not rows:
@@ -252,7 +243,9 @@ class SafeExcelWriter:
         ws = self.wb[sheet_name]
         max_len_map = self._max_len_legals if sheet_name == self.sheet_legals else self._max_len_persons
 
-        body_align = Alignment(vertical="top", wrap_text=True)
+        body_align = Alignment(wrap_text=True, vertical="top")
+        thin = Side(style="thin", color="D0D0D0")
+        body_border = Border(left=thin, right=thin, top=thin, bottom=thin)
 
         for r in rows:
             out = [clean(r.get(h, "")) for h in headers]
@@ -261,7 +254,9 @@ class SafeExcelWriter:
             row_idx = ws.max_row
             ws.row_dimensions[row_idx].height = 18
             for col_idx in range(1, len(headers) + 1):
-                ws.cell(row=row_idx, column=col_idx).alignment = body_align
+                c = ws.cell(row=row_idx, column=col_idx)
+                c.alignment = body_align
+                c.border = body_border
 
             self._update_widths(ws, headers, r, max_len_map)
 
@@ -302,40 +297,55 @@ class FedresursUnifiedParser:
 
         # warmup
         try:
-            self.s_bankrot.get("https://bankrot.fedresurs.ru/bankrupts", timeout=20)
+            self.s_bankrot.get("https://bankrot.fedresurs.ru/bankrupts", timeout=15)
         except Exception:
             pass
         try:
-            self.s_fed.get("https://fedresurs.ru/", timeout=20)
+            self.s_fed.get("https://fedresurs.ru/", timeout=15)
         except Exception:
             pass
 
     def fetch_json(self, session, url: str, tag: str, debug_key: str = "") -> Optional[dict]:
+        NO_RETRY = {400, 401, 403, 404}
+        RETRYABLE = {408, 429, 500, 502, 503, 504}
+
         for attempt in range(1, 4):
             try:
                 r = session.get(url, timeout=25)
                 ct = (r.headers.get("content-type") or "").lower()
-                head = (r.text or "")[:200].replace("\n", " ")
+                text = r.text or ""
+                head = text[:180].replace("\n", " ")
+
+                if r.status_code in NO_RETRY:
+                    print(f"[{tag}] HTTP {r.status_code} {debug_key} (no-retry) head={head!r}")
+                    return None
 
                 if r.status_code != 200:
                     print(f"[{tag}] HTTP {r.status_code} {debug_key} ct={ct} head={head!r}")
-                    time.sleep(0.9 * attempt + random.uniform(0.1, 0.4))
-                    continue
+                    if r.status_code in RETRYABLE and attempt < 3:
+                        time.sleep(0.35 * attempt + random.uniform(0.05, 0.2))
+                        continue
+                    return None
 
-                body = (r.text or "").lstrip()
+                body = text.lstrip()
                 if ("application/json" not in ct) and not (body.startswith("{") or body.startswith("[")):
                     print(f"[{tag}] NOT JSON {debug_key} ct={ct} head={head!r}")
-                    time.sleep(0.9 * attempt + random.uniform(0.1, 0.4))
-                    continue
+                    return None
 
                 return r.json()
 
             except json.JSONDecodeError as e:
                 print(f"[{tag}] JSONDecodeError {debug_key}: {e}")
-                time.sleep(0.9 * attempt + random.uniform(0.1, 0.4))
+                if attempt < 3:
+                    time.sleep(0.25 * attempt + random.uniform(0.05, 0.2))
+                    continue
+                return None
             except Exception as e:
                 print(f"[{tag}] ERROR {debug_key}: {e}")
-                time.sleep(0.9 * attempt + random.uniform(0.1, 0.4))
+                if attempt < 3:
+                    time.sleep(0.35 * attempt + random.uniform(0.05, 0.2))
+                    continue
+                return None
 
         return None
 
@@ -391,51 +401,38 @@ class FedresursUnifiedParser:
     def fed_company_publications(self, guid: str, limit: int = 50, offset: int = 0) -> dict:
         url = f"{self.fed_base}/companies/{guid}/publications?limit={limit}&offset={offset}"
         referer = f"https://fedresurs.ru/companies/{guid}"
-        return self.fetch_json_with_referer(
-            self.s_fed, url, referer, tag="FED_PUBS", debug_key=f"{guid}:{offset}"
-        ) or {}
+        return self.fetch_json_with_referer(self.s_fed, url, referer, tag="FED_PUBS", debug_key=f"{guid}:{offset}") or {}
 
     def fed_publications_count(self, guid: str) -> str:
-        data = self.fed_company_publications(guid, limit=1, offset=0)
-        if not isinstance(data, dict):
-            return "0"
-        found = data.get("found")
+        data = self.fed_company_publications(guid, limit=1, offset=0) or {}
+        found = data.get("found") if isinstance(data, dict) else None
         return str(found) if found is not None else "0"
 
     def fed_trades_count(self, guid: str) -> str:
         url = f"{self.fed_base}/companies/{guid}/trades?limit=1&offset=0"
         referer = f"https://fedresurs.ru/companies/{guid}"
-        data = self.fetch_json_with_referer(
-            self.s_fed, url, referer, tag="FED_TRADES_CNT", debug_key=guid
-        ) or {}
-
+        data = self.fetch_json_with_referer(self.s_fed, url, referer, tag="FED_TRADES_CNT", debug_key=guid) or {}
         if not isinstance(data, dict):
             return "0"
-
         for key in ("found", "total", "count", "totalElements"):
-            if key in data and data[key] is not None:
+            if data.get(key) is not None:
                 return str(data[key])
-
         return "0"
 
-    def trades_count_from_publications(self, guid: str, page_size: int = 50, max_pages: int = 20) -> int:
+    def trades_count_from_publications(self, guid: str, page_size: int = 50, max_pages: int = 3) -> int:
         TRADE_HINTS = ("торг", "аукцион", "публичн", "продаж")
-
         offset = 0
         count = 0
 
         for _ in range(max_pages):
-            data = self.fed_company_publications(guid, limit=page_size, offset=offset)
+            data = self.fed_company_publications(guid, limit=page_size, offset=offset) or {}
             items = data.get("pageData") or []
-
             if not isinstance(items, list) or not items:
                 break
-
             for pub in items:
                 t = clean(pub.get("type")).lower()
                 if any(h in t for h in TRADE_HINTS):
                     count += 1
-
             offset += page_size
 
         return count
@@ -453,12 +450,14 @@ class FedresursUnifiedParser:
 
     # ---- case from bankruptcy ----
     def extract_case_from_bankruptcy(self, bankruptcy_json: dict) -> Tuple[str, str, str, str]:
+        """
+        return: (case_number, status_name, status_code, case_end_date)
+        """
         cases = (bankruptcy_json or {}).get("legalCases") or []
         if not cases:
             return "", "", "", ""
 
         case = cases[0] or {}
-
         case_number = clean(case.get("number"))
         status_name = clean(deep_get(case, ["status", "name"]))
         status_code = clean(deep_get(case, ["status", "code"]))
@@ -469,7 +468,6 @@ class FedresursUnifiedParser:
             or ("прекращ" in low)
             or ("заверш" in low)
         )
-
         if not finished:
             return case_number, status_name, status_code, ""
 
@@ -478,13 +476,8 @@ class FedresursUnifiedParser:
             if clean(p.get("reportTypeName")) == "Финальный отчет":
                 return case_number, status_name, status_code, format_date_any(p.get("datePublish"))
 
-        dates = [
-            format_date_any(p.get("datePublish"))
-            for p in pubs
-            if clean(p.get("datePublish"))
-        ]
+        dates = [format_date_any(p.get("datePublish")) for p in pubs if clean(p.get("datePublish"))]
         end_date = max(dates) if dates else ""
-
         return case_number, status_name, status_code, end_date
 
     # ----------------- LEGAL row builder -----------------
@@ -502,16 +495,11 @@ class FedresursUnifiedParser:
             trades_count = "0"
         if str(trades_count) == "0":
             try:
-                trades_count = str(self.trades_count_from_publications(company_guid))
+                trades_count = str(self.trades_count_from_publications(company_guid, max_pages=3))
             except Exception:
                 trades_count = "0"
 
-        # bankruptcy
-        try:
-            bankruptcy = self.fed_company_bankruptcy(company_guid) or {}
-        except Exception:
-            bankruptcy = {}
-
+        bankruptcy = self.fed_company_bankruptcy(company_guid) or {}
         bn_case_number, bn_case_status_name, _, bn_case_end_date = self.extract_case_from_bankruptcy(bankruptcy)
 
         # fallback из списка
@@ -523,7 +511,7 @@ class FedresursUnifiedParser:
 
         finished_list = ("заверш" in proc_desc.lower()) or (proc_code == "ProceedingsFinished")
 
-        # статус дела
+        # статус дела (Активно/Завершено)
         if bn_case_status_name:
             low = bn_case_status_name.lower()
             finished_bn = ("прекращ" in low) or ("заверш" in low)
@@ -539,7 +527,7 @@ class FedresursUnifiedParser:
         # № дела
         nomer_dela = pick(bn_case_number, clean(last_case.get("number")))
 
-        # управляющий из /ieb
+        # управляющий из IEB
         upr_fio = clean(last_case.get("arbitrManagerFio"))
         upr_inn = ""
         upr_date = ""
@@ -553,7 +541,6 @@ class FedresursUnifiedParser:
         except Exception as e:
             print(f"[IEB] ERROR {company_guid}: {e}")
 
-        # регион
         region = item.get("region")
         region_text = clean(region.get("name")) if isinstance(region, dict) else clean(region)
 
@@ -566,7 +553,7 @@ class FedresursUnifiedParser:
             "Дата регистрации": format_date_any(fed.get("dateReg")),
             "Адрес": pick(fed.get("addressEgrul"), item.get("address")),
             "Регион": region_text,
-            "ОПФ": clean(okopf_to_text(fed.get("okopf") or {})),
+            "ОПФ": okopf_to_text(fed.get("okopf") or {}),
             "ОКВЭД": okved_code_only(fed.get("okved") or {}),
             "Статус": pick(deep_get(fed, ["status", "name"]), item.get("status")),
             "Процедура": proc_desc,
@@ -605,6 +592,13 @@ class FedresursUnifiedParser:
 
         is_ip = bool(clean(ip_row.get("ogrnip")))
 
+        status_name = clean(deep_get(case, ["status", "name"]))
+        status_desc = clean(deep_get(case, ["status", "description"]))
+        case_number = clean(case.get("number"))
+
+        # ✅ ВАЖНО: статус банкротства теперь "Да/Нет", а процедура — отдельно
+        status_bankrotstva = "Да" if (case_number or status_name or status_desc) else "Нет"
+
         row = {
             "Тип": "ИП" if is_ip else "ФЛ",
             "ФИО": pick(item.get("fio"), fedp.get("fullName"), fedp.get("fio")),
@@ -620,17 +614,23 @@ class FedresursUnifiedParser:
             "ОКВЭД": okved_code_only(ip_row.get("okved") or {}),
             "Дата регистрации ИП": format_date_any(ip_row.get("dateReg")),
             "Дата прекращения ИП": termination_date,
-            "Статус банкротства": clean(deep_get(case, ["status", "description"])),
-            "Процедура": clean(deep_get(case, ["status", "description"])),
-            "№ дела": clean(case.get("number")),
+            "Статус банкротства": status_bankrotstva,
+            "Процедура": status_desc,
+            "№ дела": case_number,
             "Управляющий (ФИО)": clean(case.get("arbitrManagerFio")),
             "Ссылка": f"https://fedresurs.ru/persons/{guid}",
         }
         return row
 
     # ----------------- RUN -----------------
-    def run(self, limit_legals: int, limit_persons: int, out_xlsx: str,
-            page_size: int = 15, batch_size: int = 30) -> str:
+    def run(
+        self,
+        limit_legals: int,
+        limit_persons: int,
+        out_xlsx: str,
+        page_size: int = 15,
+        batch_size: int = 30,
+    ) -> str:
 
         legal_headers = [
             "Наименование", "ИНН", "ОГРН", "КПП", "УК", "Дата регистрации", "Адрес",
@@ -747,8 +747,8 @@ class FedresursUnifiedParser:
 if __name__ == "__main__":
     parser = FedresursUnifiedParser()
 
-    LIMIT_LEGALS = 500
-    LIMIT_PERSONS = 500
+    LIMIT_LEGALS = 1000
+    LIMIT_PERSONS = 1000
 
     out = f"bankrot_data_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
     parser.run(limit_legals=LIMIT_LEGALS, limit_persons=LIMIT_PERSONS, out_xlsx=out)
